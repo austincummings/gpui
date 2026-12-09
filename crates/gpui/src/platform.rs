@@ -1389,6 +1389,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<Box<dyn std::any::Any>> {
         None
     }
+    /// Attaches a backend-specific, owned native-view request without interpreting a raw pointer.
+    fn attach_native_view_request(
+        &self,
+        _id: crate::NativeViewId,
+        _request: Box<dyn std::any::Any>,
+    ) -> anyhow::Result<Box<dyn std::any::Any>> {
+        anyhow::bail!("this window does not support the requested native view")
+    }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
     fn set_focused_native_view(&self, _id: Option<crate::NativeViewId>) {}
@@ -1415,6 +1423,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Presents hitboxes with their matching scene for platforms that route pointer input
+    /// through compositor input regions rather than a synchronous hit-test callback.
+    fn draw_with_hitboxes(&self, scene: &Scene, _hitboxes: &[crate::Hitbox]) {
+        self.draw(scene);
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

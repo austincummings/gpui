@@ -242,8 +242,10 @@ pub(crate) fn take_wayland_socket_from_environment() -> Option<UnixStream> {
 #[derive(Clone)]
 pub struct Globals {
     pub qh: QueueHandle<WaylandClientStatePtr>,
+    pub registry: Rc<GlobalList>,
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub compositor: wl_compositor::WlCompositor,
+    pub subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub primary_selection_manager:
@@ -278,6 +280,7 @@ impl Globals {
         let dialog_v = XdgWmDialogV1::interface().version;
         Ok(Globals {
             activation: globals.bind(&qh, 1..=1, ()).ok(),
+            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             compositor: globals
                 .bind(
                     &qh,
@@ -314,6 +317,7 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            registry: Rc::new(globals),
             executor,
             qh,
             frame_ping,
@@ -364,6 +368,7 @@ pub(crate) struct WaylandClientState {
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    native_pointer: Option<super::native_view::Target>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -1070,6 +1075,7 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            native_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1636,6 +1642,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         return;
                     };
                     if let Some(wl_pointer) = state.wl_pointer.take() {
+                        state.native_pointer = None;
                         wl_pointer.release();
                     }
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
@@ -2005,6 +2012,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             }
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());
+                state.native_pointer = None;
 
                 if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
                     cursor_shape_device.destroy();
@@ -2416,6 +2424,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+
+        if let wl_pointer::Event::Enter { surface, .. } = &event {
+            state.native_pointer = surface.data::<super::native_view::Target>().cloned();
+        }
+        if let Some(target) = &state.native_pointer {
+            let producer = state
+                .windows
+                .get(&target.window)
+                .and_then(|window| window.native_view(target.id));
+            if matches!(event, wl_pointer::Event::Leave { .. }) {
+                state.native_pointer = None;
+            }
+            drop(state);
+            if let Some(producer) = producer {
+                producer.pointer(wl_pointer, &event);
+            }
+            return;
+        }
 
         match event {
             wl_pointer::Event::Enter {

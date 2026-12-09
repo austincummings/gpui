@@ -29,8 +29,10 @@ impl NativeViewId {
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
-/// Only macOS shows native views so far, where the view is an `NSView`.
-/// [`NativeView::new`] fails on every other platform.
+/// [`NativeView::new`] attaches an `NSView` on macOS. The Wayland backend in
+/// `gpui_platform_linux` provides its own constructor for child-controlled surfaces.
+/// The AppKit keyboard and shared-press behavior below is macOS-specific;
+/// Wayland routes the pointer to one surface according to GPUI hitboxes.
 ///
 /// The view is composited beneath the window's GPUI content and shows through
 /// wherever this handle is used as an element, so elements painted after it
@@ -93,8 +95,7 @@ impl NativeView {
     ///
     /// # Errors
     ///
-    /// Fails on platforms that cannot composite native views, which is every
-    /// platform but macOS for now.
+    /// Fails on platforms that do not embed raw toolkit view pointers.
     ///
     /// # Safety
     ///
@@ -112,6 +113,28 @@ impl NativeView {
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
+        Ok(Self::from_attachment(id, attachment, window, cx))
+    }
+
+    /// For platform integrations: attach an owned request understood by the window backend.
+    pub fn from_platform_request(
+        request: Box<dyn Any>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let id = NativeViewId(window.next_native_view_id);
+        let attachment = window
+            .platform_window
+            .attach_native_view_request(id, request)?;
+        Ok(Self::from_attachment(id, attachment, window, cx))
+    }
+
+    fn from_attachment(
+        id: NativeViewId,
+        attachment: Box<dyn Any>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         window.next_native_view_id += 1;
         let state = Rc::new(NativeViewState {
             id,
@@ -123,7 +146,7 @@ impl NativeView {
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Ok(Self(state))
+        Self(state)
     }
 }
 

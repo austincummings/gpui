@@ -133,6 +133,11 @@ xim = { git = "https://github.com/zed-industries/xim-rs.git", rev = "16f35a2c881
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 async-io.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]
+
+[[example]]
+name = "wayland_checkerboard"
+required-features = ["wayland"]

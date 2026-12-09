@@ -1462,6 +1462,18 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
 
 // --- surfaces --- //
 
+@vertex
+fn vs_native_view(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> @builtin(position) vec4<f32> {
+    let rect = load_native_view_bounds(instance_id);
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    return to_device_position_impl(rect.origin + unit_vertex * rect.size);
+}
+
+@fragment
+fn fs_native_view() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 struct SurfaceParams {
     bounds: Bounds,
     content_mask: Bounds,

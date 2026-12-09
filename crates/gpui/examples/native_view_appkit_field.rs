@@ -222,5 +222,5 @@ fn main() {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("Native views are only composited on macOS.");
+    eprintln!("This AppKit text field example requires macOS.");
 }

@@ -125,6 +125,7 @@ pub struct WgpuSurfaceConfig {
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
+    native_views: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
@@ -162,6 +163,7 @@ struct InstanceAllocation {
 
 struct InstanceBindings {
     quads: InstanceBinding,
+    native_views: Option<InstanceBinding>,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
     underlines: InstanceBinding,
@@ -871,6 +873,22 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let native_views = create_pipeline(
+            "native_views",
+            "vs_native_view",
+            "fs_native_view",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                blend: None,
+                ..color_target
+            })],
+            false,
+            &shader_module,
+        );
+
         let shadows = create_pipeline(
             "shadows",
             "vs_shadow",
@@ -986,6 +1004,7 @@ impl WgpuRendererCore {
         WgpuPipelines {
             quads,
             opaque_quads,
+            native_views,
             shadows,
             path_tiles,
             underlines,
@@ -1055,6 +1074,10 @@ impl WgpuRenderer {
         }
     }
 
+    pub fn supports_premultiplied_alpha(&self) -> bool {
+        self.transparent_alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied
+    }
+
     #[allow(dead_code)]
     pub fn viewport_size(&self) -> Size<DevicePixels> {
         Size {
@@ -1088,6 +1111,11 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_with_pre_present(scene, || {})
+    }
+
+    /// Stages synchronized window-system state only when the matching frame is ready to present.
+    pub fn draw_with_pre_present(&mut self, scene: &Scene, before_present: impl FnOnce()) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1167,6 +1195,7 @@ impl WgpuRenderer {
             return false;
         }
 
+        before_present();
         core.resources.queue.present(frame);
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
@@ -1560,8 +1589,16 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // Native views are only composited by the Metal renderer.
-                    PrimitiveBatch::NativeViews(_) => {}
+                    PrimitiveBatch::NativeViews(range) => {
+                        if let Some(instances) = &instance_bindings.native_views {
+                            self.draw_instances(
+                                instances,
+                                &self.resources().pipelines.native_views,
+                                instance_range(range),
+                                &mut pass,
+                            );
+                        }
+                    }
                 }
             }
             if let Some(queries) = queries {
@@ -1622,6 +1659,20 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.quads,
             )?,
+            native_views: if scene.native_views.is_empty() {
+                None
+            } else {
+                let rectangles: Vec<PodBounds> = scene
+                    .native_views
+                    .iter()
+                    .map(|view| view.bounds.intersect(&view.content_mask.bounds).into())
+                    .collect();
+                Some(self.write_instance_binding(
+                    "native_view_rects",
+                    instance_offset,
+                    &rectangles,
+                )?)
+            },
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -2924,6 +2975,36 @@ mod tests {
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     #[cfg(target_os = "linux")]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn native_view_erases_only_its_clip_and_preserves_the_overlay() -> Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let background = solid_quad(0., 0., 32., 32., gpui::red());
+        let overlay = solid_quad(16., 0., 16., 32., gpui::blue());
+        let mut scene = Scene::default();
+        scene.insert_primitive(background);
+        scene.insert_primitive(gpui::PaintNativeView {
+            id: gpui::NativeViewId::for_test(1),
+            hitbox_id: gpui::HitboxId::placeholder(),
+            order: 0,
+            bounds: background.bounds,
+            content_mask: ContentMask {
+                bounds: solid_quad(8., 8., 16., 16., gpui::red()).bounds,
+            },
+            background: gpui::transparent_black(),
+        });
+        scene.insert_primitive(overlay);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        assert_pixel(&image, 7, 8, RED);
+        assert_pixel(&image, 8, 7, RED);
+        assert_pixel(&image, 8, 8, [0; 4]);
+        assert_pixel(&image, 15, 23, [0; 4]);
+        assert_pixel(&image, 15, 24, RED);
+        assert_pixel(&image, 16, 8, BLUE);
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -567,5 +567,7 @@ fn main() {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("Native views are only composited on macOS.");
+    eprintln!(
+        "This WKWebView example requires macOS. On Wayland, run the wayland_checkerboard example in gpui_platform_linux."
+    );
 }

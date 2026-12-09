@@ -2350,6 +2350,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "strum",
+ "tempfile",
  "url",
  "uuid",
  "wayland-backend",

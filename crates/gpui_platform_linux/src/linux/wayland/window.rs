@@ -123,6 +123,7 @@ pub struct WaylandWindowState {
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
+    native_views: super::native_view::Host,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -628,6 +629,7 @@ impl WaylandWindowState {
             outputs: FxHashMap::default(),
             display: None,
             renderer: Some(renderer),
+            native_views: Default::default(),
             bounds,
             scale: 1.0,
             input_handler: None,
@@ -793,6 +795,7 @@ impl Drop for WaylandWindow {
 
         let client = state.client.clone();
 
+        state.native_views.close();
         state.renderer.take();
 
         // Destroy blur first, this has no dependencies.
@@ -907,6 +910,13 @@ impl WaylandWindow {
 impl WaylandWindowStatePtr {
     pub fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
+    }
+
+    pub(super) fn native_view(
+        &self,
+        id: gpui::NativeViewId,
+    ) -> Option<Rc<dyn super::native_view::WaylandView>> {
+        self.state.borrow().native_views.producer(id)
     }
 
     pub fn surface(&self) -> wl_surface::WlSurface {
@@ -2065,9 +2075,36 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn attach_native_view_request(
+        &self,
+        id: gpui::NativeViewId,
+        request: Box<dyn std::any::Any>,
+    ) -> anyhow::Result<Box<dyn std::any::Any>> {
+        let request = request
+            .downcast::<super::native_view::Request>()
+            .map_err(|_| anyhow::anyhow!("not a Wayland native view request"))?;
+        let state = self.borrow();
+        anyhow::ensure!(
+            state
+                .renderer
+                .as_ref()
+                .is_some_and(WgpuRenderer::supports_premultiplied_alpha),
+            "Wayland native views require premultiplied presentation"
+        );
+        state
+            .native_views
+            .attach(id, *request, &state.globals, &state.surface)
+    }
+
     fn draw(&self, scene: &Scene) {
+        self.draw_with_hitboxes(scene, &[]);
+    }
+
+    fn draw_with_hitboxes(&self, scene: &Scene, hitboxes: &[gpui::Hitbox]) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        let transparent = state.is_transparent() || !scene.native_views.is_empty();
+        let opaque_area = window_opaque_area(state);
         let Some(renderer) = &mut state.renderer else {
             return;
         };
@@ -2100,7 +2137,27 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        renderer.update_transparency(transparent);
+        let mut synchronized = super::native_view::SynchronizedChildren::default();
+        if renderer.draw_with_pre_present(scene, || {
+            let previously_showing = state.native_views.showing();
+            synchronized = state.native_views.stage(
+                &state.globals,
+                &state.surface,
+                scene,
+                hitboxes,
+                state.scale,
+                state.bounds.size,
+            );
+            if previously_showing != state.native_views.showing() {
+                set_opaque_area(
+                    &state.globals,
+                    &state.surface,
+                    opaque_area.filter(|_| !state.native_views.showing()),
+                );
+            }
+        }) {
+            synchronized.resume();
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
@@ -2189,35 +2246,13 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        let state = self.borrow();
-        match region {
-            // No region means the whole surface receives input.
-            None => state.surface.set_input_region(None),
-            // A region restricts input to its rectangles. An empty region
-            // receives no input at all.
-            Some(rects) => {
-                let wl_region = state
-                    .globals
-                    .compositor
-                    .create_region(&state.globals.qh, ());
-                for rect in rects {
-                    let rect = rect.map(|pixels| f32::from(pixels) as i32);
-                    wl_region.add(
-                        rect.origin.x,
-                        rect.origin.y,
-                        rect.size.width,
-                        rect.size.height,
-                    );
-                }
-                state.surface.set_input_region(Some(&wl_region));
-                wl_region.destroy();
-            }
-        }
-
-        // Commit so the new input region applies immediately. Otherwise it
-        // waits for the next frame, which could be the very click we want to
-        // allow passing through.
-        state.surface.commit();
+        let state = &mut *self.borrow_mut();
+        state.native_views.set_input_region(
+            &state.globals,
+            &state.surface,
+            state.bounds.size,
+            region,
+        );
     }
 
     fn window_decorations(&self) -> Decorations {
@@ -2480,45 +2515,47 @@ mod rounded_rect_tests {
     }
 }
 
-fn update_window(mut state: RefMut<WaylandWindowState>) {
-    let opaque = !state.is_transparent();
-
-    if let Some(renderer) = &mut state.renderer {
-        renderer.update_transparency(!opaque);
-    }
-
-    let area = inset_by_tiling(
+fn window_area(state: &WaylandWindowState) -> Bounds<i32> {
+    inset_by_tiling(
         state.bounds.map_origin(|_| px(0.0)),
         state.inset(),
         state.tiling,
     )
     .map(|value| value.to_i32())
-    .map_size(|value| value.max(0));
+    .map_size(|value| value.max(0))
+}
 
-    let region = state
-        .globals
-        .compositor
-        .create_region(&state.globals.qh, ());
+fn window_opaque_area(state: &WaylandWindowState) -> Option<Bounds<i32>> {
+    (!state.is_transparent()).then(|| window_area(state))
+}
 
-    // Client decorations include transparent shadows and antialiased corners,
-    // so don't promise the compositor an opaque region.
-    if state.background_appearance == WindowBackgroundAppearance::Opaque
-        && state.decorations == WindowDecorations::Server
-    {
+fn set_opaque_area(globals: &Globals, surface: &wl_surface::WlSurface, area: Option<Bounds<i32>>) {
+    if let Some(area) = area {
+        let region = globals.compositor.create_region(&globals.qh, ());
         region.add(
             area.origin.x,
             area.origin.y,
             area.size.width,
             area.size.height,
         );
-
-        // Promise the compositor that this region of the window surface
-        // contains no transparent pixels. This allows the compositor to skip
-        // updating whatever is behind the surface for better performance.
-        state.surface.set_opaque_region(Some(&region));
+        surface.set_opaque_region(Some(&region));
+        region.destroy();
     } else {
-        state.surface.set_opaque_region(None);
+        surface.set_opaque_region(None);
     }
+}
+
+fn update_window(mut state: RefMut<WaylandWindowState>) {
+    let opaque_area = window_opaque_area(&state).filter(|_| !state.native_views.showing());
+    if let Some(renderer) = &mut state.renderer {
+        renderer.update_transparency(opaque_area.is_none());
+    }
+    set_opaque_area(&state.globals, &state.surface, opaque_area);
+    let area = window_area(&state);
+    let region = state
+        .globals
+        .compositor
+        .create_region(&state.globals.qh, ());
 
     // Prefer the ext-background-effect protocol, as it is DE agnostic and
     // replaces the deprecated kde-blur protocol, which is no longer supported

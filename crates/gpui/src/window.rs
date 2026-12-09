@@ -4390,7 +4390,8 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        self.platform_window
+            .draw_with_hitboxes(&self.rendered_frame.scene, &self.rendered_frame.hitboxes);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,

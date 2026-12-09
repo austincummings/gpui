@@ -74,6 +74,11 @@ fn read_bounds(cursor: ptr<function, InstanceCursor>) -> Bounds {
     return Bounds(read_vec2_f32(cursor), read_vec2_f32(cursor));
 }
 
+fn load_native_view_bounds(instance_id: u32) -> Bounds {
+    var cursor = instance_cursor(instance_id * 4u);
+    return read_bounds(&cursor);
+}
+
 fn read_corners(cursor: ptr<function, InstanceCursor>) -> Corners {
     return Corners(
         read_f32(cursor),

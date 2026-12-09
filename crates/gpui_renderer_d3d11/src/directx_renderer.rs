@@ -544,7 +544,7 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
+                // The Windows platform does not attach native views.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
             .with_context(|| {

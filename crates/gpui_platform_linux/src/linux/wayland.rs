@@ -2,6 +2,7 @@ mod client;
 mod clipboard;
 mod cursor;
 mod display;
+pub mod native_view;
 mod popup;
 mod serial;
 mod window;

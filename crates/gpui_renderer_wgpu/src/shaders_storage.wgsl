@@ -6,6 +6,7 @@
 // buffer its own entry points read.
 
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
+@group(1) @binding(0) var<storage, read> b_native_view_bounds: array<Bounds>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
@@ -13,6 +14,10 @@
 
 fn load_quad(instance_id: u32) -> Quad {
     return b_quads[instance_id];
+}
+
+fn load_native_view_bounds(instance_id: u32) -> Bounds {
+    return b_native_view_bounds[instance_id];
 }
 
 fn load_shadow(instance_id: u32) -> Shadow {
