@@ -20,6 +20,7 @@ doctest = false
 
 [features]
 default = ["keyring", "wayland", "x11"]
+experimental-glass = ["gpui_renderer_wgpu?/experimental-glass"]
 keyring = ["dep:oo7"]
 test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support"]
 # Shape text with cosmic-text. Without it, every character has the same width.

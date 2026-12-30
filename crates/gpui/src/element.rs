@@ -105,6 +105,18 @@ pub trait Element: 'static + Sized {
         cx: &mut App,
     );
 
+    /// Exposes a direct child's ordinary style and hitbox to a glass container.
+    /// Only elements painting through `Interactivity::paint` at their own
+    /// prepainted bounds participate. Do not descend through a view or wrapper.
+    #[cfg(feature = "experimental-glass")]
+    #[doc(hidden)]
+    fn glass_interactivity<'a>(
+        &'a mut self,
+        _prepaint: &'a Self::PrepaintState,
+    ) -> Option<(&'a mut crate::Interactivity, Option<&'a crate::Hitbox>)> {
+        None
+    }
+
     /// Returns the accessible role for this element, if any.
     /// Elements that return `None` are not included in the accessibility tree.
     ///
@@ -332,6 +344,14 @@ trait ElementObject {
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
 
     fn prepaint(&mut self, window: &mut Window, cx: &mut App);
+
+    #[cfg(feature = "experimental-glass")]
+    fn prepare_glass(
+        &mut self,
+        now: crate::Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<&mut crate::glass::PreparedGlass>;
 
     fn paint(&mut self, window: &mut Window, cx: &mut App);
 
@@ -666,6 +686,26 @@ where
         Drawable::prepaint(self, window, cx);
     }
 
+    #[cfg(feature = "experimental-glass")]
+    fn prepare_glass(
+        &mut self,
+        now: crate::Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<&mut crate::glass::PreparedGlass> {
+        let ElementDrawPhase::Prepaint {
+            global_id,
+            bounds,
+            prepaint,
+            ..
+        } = &self.phase
+        else {
+            return None;
+        };
+        let (interactivity, hitbox) = self.element.glass_interactivity(prepaint)?;
+        interactivity.prepare_glass(global_id.as_ref(), *bounds, hitbox, now, window, cx)
+    }
+
     #[inline]
     fn paint(&mut self, window: &mut Window, cx: &mut App) {
         Drawable::paint(self, window, cx);
@@ -776,6 +816,16 @@ impl AnyElement {
     /// request autoscroll before the final paint pass is confirmed.
     pub fn prepaint(&mut self, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
         window.prepaint_and_find_focus(cx, |window, cx| self.0.prepaint(window, cx))
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    pub(crate) fn prepare_glass(
+        &mut self,
+        now: crate::Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<&mut crate::glass::PreparedGlass> {
+        self.0.prepare_glass(now, window, cx)
     }
 
     /// Paints the element stored in this `AnyElement`.

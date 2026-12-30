@@ -21,6 +21,8 @@ doctest = false
 
 [features]
 default = ["multithreaded", "image", "keyring"]
+# Enable optics on the Linux/FreeBSD renderer and a solid fill on other backends.
+experimental-glass = ["gpui/experimental-glass", "gpui_platform_linux/experimental-glass", "gpui_renderer_wgpu?/experimental-glass"]
 image = ["gpui/image"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
@@ -38,6 +40,18 @@ test-support = ["gpui/test-support", "gpui_platform_ios/test-support", "gpui_pla
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
+
+[[example]]
+name = "experimental_glass"
+required-features = ["experimental-glass"]
+
+[[example]]
+name = "glass_playground"
+required-features = ["experimental-glass"]
+
+[[test]]
+name = "glass"
+required-features = ["experimental-glass", "test-support"]
 
 [[test]]
 name = "native"
@@ -64,6 +78,11 @@ required-features = ["bench-support"]
 name = "focus_cleanup"
 harness = false
 required-features = ["bench-support"]
+
+[[bench]]
+name = "glass_frames"
+harness = false
+required-features = ["bench-support", "experimental-glass"]
 
 [[bench]]
 name = "inspector_render"

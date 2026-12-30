@@ -1959,6 +1959,8 @@ pub struct Interactivity {
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
     pub base_style: StyleRefinement,
+    #[cfg(feature = "experimental-glass")]
+    prepared_glass: Option<ElementBox<crate::glass::PreparedGlass>>,
     pub(crate) focus_style: Option<ConditionalStyle>,
     pub(crate) in_focus_style: Option<ConditionalStyle>,
     pub(crate) focus_visible_style: Option<ConditionalStyle>,
@@ -2244,6 +2246,10 @@ impl Interactivity {
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
+        #[cfg(feature = "experimental-glass")]
+        if self.element_id.is_some() && style.interactive_glass().is_some() {
+            return true;
+        }
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
@@ -2347,6 +2353,48 @@ impl Interactivity {
         }
     }
 
+    #[cfg(feature = "experimental-glass")]
+    pub(crate) fn prepare_glass(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        bounds: Bounds<Pixels>,
+        hitbox: Option<&Hitbox>,
+        now: crate::Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<&mut crate::glass::PreparedGlass> {
+        if !matches!(self.base_style.background, Some(crate::Fill::Glass(_))) {
+            return None;
+        }
+        let prepared = window.with_optional_state_mut(id, |state, window| {
+            let style = self.compute_style_internal(hitbox, state.as_deref(), window, cx);
+            let paint = match style.background {
+                Some(crate::Fill::Glass(material)) if style.visibility != Visibility::Hidden => {
+                    Some(
+                        crate::glass::GlassPaint::from_style(
+                            &style,
+                            id,
+                            hitbox,
+                            state.as_deref(),
+                            Some(now),
+                            window,
+                            cx,
+                        )
+                        .unwrap_or_else(|| {
+                            crate::glass::GlassPaint::resting(bounds, material.normalized())
+                        }),
+                    )
+                }
+                _ => None,
+            };
+            crate::glass::PreparedGlass { style, paint }
+        });
+        Some(
+            self.prepared_glass
+                .insert(ElementBox::new_with(|| prepared)),
+        )
+    }
+
     /// Paint this element according to this interactivity state's configured styles
     /// and bind the element's mouse and keyboard events.
     ///
@@ -2369,8 +2417,18 @@ impl Interactivity {
         window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
             |element_state, window| {
-                let style =
-                    self.compute_style_internal(hitbox, element_state.as_deref(), window, cx);
+                #[cfg(feature = "experimental-glass")]
+                let mut prepared = self.prepared_glass.take();
+                let resolve = |window: &mut Window, cx: &mut App| {
+                    self.compute_style_internal(hitbox, element_state.as_deref(), window, cx)
+                };
+                #[cfg(not(feature = "experimental-glass"))]
+                let style = resolve(window, cx);
+                #[cfg(feature = "experimental-glass")]
+                let style = match &mut prepared {
+                    Some(p) => mem::take(&mut p.style),
+                    None => resolve(window, cx),
+                };
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2389,7 +2447,25 @@ impl Interactivity {
                 }
 
                 window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                    #[cfg(feature = "experimental-glass")]
+                    let glass = prepared.as_mut().and_then(|p| p.paint.take()).or_else(|| {
+                        crate::glass::GlassPaint::from_style(
+                            &style,
+                            global_id,
+                            hitbox,
+                            element_state.as_deref(),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    #[cfg(feature = "experimental-glass")]
+                    let interactive_glass = glass
+                        .as_ref()
+                        .is_some_and(|paint| paint.material.interaction.is_some());
+                    #[cfg(not(feature = "experimental-glass"))]
+                    let interactive_glass = false;
+                    let paint_contents = |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
@@ -2426,6 +2502,7 @@ impl Interactivity {
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state,
+                                                interactive_glass,
                                                 window,
                                                 cx,
                                             );
@@ -2468,7 +2545,15 @@ impl Interactivity {
                                 },
                             );
                         });
-                    });
+                    };
+                    style.paint_with_state(
+                        bounds,
+                        window,
+                        cx,
+                        #[cfg(feature = "experimental-glass")]
+                        glass,
+                        paint_contents,
+                    );
                 });
             },
         );
@@ -2595,6 +2680,7 @@ impl Interactivity {
         &mut self,
         hitbox: &Hitbox,
         element_state: Option<&mut InteractiveElementState>,
+        interactive_glass: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2675,6 +2761,7 @@ impl Interactivity {
             if !click_listeners.is_empty()
                 || !aux_click_listeners.is_empty()
                 || drag_listener.is_some()
+                || interactive_glass
             {
                 let pending_mouse_down = element_state
                     .pending_mouse_down
@@ -2776,6 +2863,9 @@ impl Interactivity {
                                 }
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation());
+                                if interactive_glass {
+                                    window.refresh();
+                                }
                             }
                         }
                     });
@@ -2786,6 +2876,9 @@ impl Interactivity {
                         let hitbox = hitbox.clone();
                         move |event: &KeyUpEvent, phase, window, cx| {
                             if phase.bubble() && !window.default_prevented() {
+                                if interactive_glass && pending_keyboard_down.borrow().is_some() {
+                                    window.refresh();
+                                }
                                 let stroke = &event.keystroke;
                                 let keyboard_button = if stroke.key.eq("enter") {
                                     Some(KeyboardButton::Enter)
@@ -3504,6 +3597,14 @@ where
 
     fn id(&self) -> Option<ElementId> {
         self.element.id()
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    fn glass_interactivity<'a>(
+        &'a mut self,
+        prepaint: &'a Self::PrepaintState,
+    ) -> Option<(&'a mut Interactivity, Option<&'a Hitbox>)> {
+        self.element.glass_interactivity(prepaint)
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {

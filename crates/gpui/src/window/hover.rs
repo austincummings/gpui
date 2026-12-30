@@ -77,9 +77,20 @@ impl Window {
         laid_out: Option<&Rc<Cell<LaidOutHover>>>,
         cx: &App,
     ) -> bool {
+        self.track_hover(hitbox, laid_out.map(|state| (state, style)), cx)
+    }
+
+    /// Paint-only effects also need invalidation when another hitbox moves
+    /// over a cached view without the pointer itself moving.
+    pub(crate) fn track_hover(
+        &mut self,
+        hitbox: GroupHitbox,
+        layout: Option<(&Rc<Cell<LaidOutHover>>, &StyleRefinement)>,
+        cx: &App,
+    ) -> bool {
         let hovered = self.applies_hover_style(&hitbox, cx);
         if self.invalidator.is_paint() {
-            let needs_layout = laid_out.is_some_and(|laid_out| {
+            let needs_layout = layout.is_some_and(|(laid_out, style)| {
                 laid_out.get().is_hovered() != hovered && !style.only_affects_paint()
             });
             let view = self.current_view();
@@ -88,7 +99,7 @@ impl Window {
                 .push_painted_hover(PaintedHover {
                     hitbox,
                     hovered,
-                    laid_out: laid_out.cloned(),
+                    laid_out: layout.map(|(state, _)| state.clone()),
                     needs_layout,
                     view,
                 });

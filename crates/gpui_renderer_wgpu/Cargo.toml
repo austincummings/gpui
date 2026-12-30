@@ -20,6 +20,7 @@ doctest = false
 
 [features]
 default = []
+experimental-glass = ["gpui/experimental-glass-renderer"]
 bench-support = ["gpui/bench-support", "headless-renderer"]
 font-kit = ["dep:font-kit"]
 test-support = ["gpui/test-support", "headless-renderer"]

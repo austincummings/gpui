@@ -48,6 +48,8 @@ mod file_system;
 mod focus;
 mod geometry;
 mod gestures;
+#[cfg(feature = "experimental-glass")]
+mod glass;
 mod global;
 mod image_format;
 mod input;
@@ -208,6 +210,11 @@ pub use gestures::{
     GestureKinds, GestureTuning, NullPlatformGestures, OngoingScroll, PlatformGestures,
     ScrollPhysics,
 };
+#[cfg(feature = "experimental-glass")]
+pub use glass::{
+    GlassDebug, GlassGroup, GlassInput, GlassInteraction, GlassMaterial, GlassShape,
+    glass_container, glass_group, liquid_glass,
+};
 pub use global::{Global, ReadGlobal, UpdateGlobal};
 pub use image_format::{ClipboardImagePreferences, ImageFormat, ImageFormatIter};
 pub use input::{ElementInputHandler, EntityInputHandler};
@@ -300,6 +307,9 @@ pub use scene::{
     PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
     quad_depth_scale,
 };
+#[cfg(feature = "experimental-glass")]
+#[doc(hidden)]
+pub use scene::{ExperimentalGlass, GlassFusion, GlassMember};
 pub use shared_uri::SharedUri;
 pub use spring::{
     AnimationPhase, Interpolate, SpringAnimation, SpringConfig, SpringPlayback, SpringState,

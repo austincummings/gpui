@@ -1,3 +1,5 @@
+#[cfg(feature = "experimental-glass")]
+use crate::experimental_glass::{GlassDraw, GlassPass};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -70,7 +72,7 @@ struct GlobalParams {
     pad: u32,
 }
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 struct DepthTexture {
     texture: wgpu::Texture,
@@ -170,6 +172,18 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
 }
 
+/// All passes share the same instance indices, including the flattened path tile stream.
+struct SceneEncoder<'a> {
+    encoder: wgpu::CommandEncoder,
+    scene: &'a Scene,
+    globals: GlobalParams,
+    instances: InstanceBindings,
+    depth_view: &'a wgpu::TextureView,
+    clear_color: wgpu::Color,
+    queries: Option<&'a mut (dyn FrameQueries + 'static)>,
+    path_tile_cursor: usize,
+}
+
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
@@ -225,8 +239,13 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    #[cfg(feature = "experimental-glass")]
+    glass_pass: Option<GlassPass>,
     /// The format the pipelines draw into, for creating offscreen render targets.
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    #[cfg(any(
+        feature = "experimental-glass",
+        all(not(target_family = "wasm"), any(test, feature = "headless-renderer"))
+    ))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -1393,7 +1412,12 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+            #[cfg(feature = "experimental-glass")]
+            glass_pass: None,
+            #[cfg(any(
+                feature = "experimental-glass",
+                all(not(target_family = "wasm"), any(test, feature = "headless-renderer"))
+            ))]
             target_format,
             max_texture_size,
         }
@@ -1408,7 +1432,14 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
-        #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+        #[cfg(feature = "experimental-glass")]
+        {
+            self.glass_pass = None;
+        }
+        #[cfg(any(
+            feature = "experimental-glass",
+            all(not(target_family = "wasm"), any(test, feature = "headless-renderer"))
+        ))]
         {
             self.target_format = surface_format;
         }
@@ -1473,7 +1504,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -1507,6 +1538,12 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
+        #[cfg(feature = "experimental-glass")]
+        let lenses = scene.experimental_glass();
+        #[cfg(feature = "experimental-glass")]
+        if !lenses.is_empty() {
+            self.prepare_glass(size, lenses)?;
+        }
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1517,13 +1554,107 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
-        let mut encoder =
+        let encoder =
             self.resources()
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
 
+        let mut frame = SceneEncoder {
+            encoder,
+            scene,
+            globals,
+            instances: instance_bindings,
+            depth_view,
+            clear_color,
+            queries,
+            path_tile_cursor: 0,
+        };
+
+        #[cfg(feature = "experimental-glass")]
+        if let Some(first) = lenses.first() {
+            let optics = self.glass_pass.as_ref().context("glass pass missing")?;
+            self.record_scene_pass(
+                &mut frame,
+                optics.backdrop(),
+                0..first.quad_count,
+                scene.batches_for_glass_segment(0),
+                None,
+            )?;
+            for (index, lens) in lenses.iter().enumerate() {
+                // Each lens reads the entire prefix, including earlier lenses.
+                // Its own foreground is drawn afterwards in the same pass.
+                let (target, draw) = optics.begin_lens(&mut frame.encoder, index, frame_view);
+                let end = lenses
+                    .get(index + 1)
+                    .map_or(scene.quads.len(), |next| next.quad_count);
+                self.record_scene_pass(
+                    &mut frame,
+                    target,
+                    lens.quad_count..end,
+                    scene.batches_for_glass_segment(index + 1),
+                    Some(draw),
+                )?;
+            }
+            self.resources.queue.submit([frame.encoder.finish()]);
+            return Ok(());
+        }
+
+        self.record_scene_pass(
+            &mut frame,
+            frame_view,
+            0..scene.quads.len(),
+            scene.batches(),
+            #[cfg(feature = "experimental-glass")]
+            None,
+        )?;
+        self.resources.queue.submit([frame.encoder.finish()]);
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    fn prepare_glass(
+        &mut self,
+        size: Size<DevicePixels>,
+        lenses: &[gpui::ExperimentalGlass],
+    ) -> Result<()> {
+        let resources = &self.resources;
+        let optics = self.glass_pass.get_or_insert_with(|| {
+            GlassPass::new(
+                &resources.device,
+                self.target_format,
+                size,
+                &resources.bind_group_layouts.texture,
+                &resources.atlas_sampler,
+            )
+        });
+        optics.prepare(
+            &resources.device,
+            &resources.queue,
+            &resources.atlas_sampler,
+            size,
+            lenses,
+        )
+    }
+
+    fn record_scene_pass(
+        &self,
+        frame: &mut SceneEncoder<'_>,
+        frame_view: &wgpu::TextureView,
+        quads: Range<usize>,
+        batches: impl Iterator<Item = PrimitiveBatch>,
+        #[cfg(feature = "experimental-glass")] glass: Option<GlassDraw<'_>>,
+    ) -> Result<()> {
+        let scene = frame.scene;
+        let instance_bindings = &frame.instances;
+        let depth_scale = frame.globals.depth_scale;
+        let encoder = &mut frame.encoder;
+        let queries = &mut frame.queries;
+        let mut path_tile_cursor = frame.path_tile_cursor;
+        let load = wgpu::LoadOp::Clear(frame.clear_color);
+        #[cfg(feature = "experimental-glass")]
+        let load = glass.as_ref().map_or(load, GlassDraw::load_op);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -1534,13 +1665,13 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
+                    view: frame.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
@@ -1552,20 +1683,24 @@ impl WgpuRendererCore {
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
             }
+            #[cfg(feature = "experimental-glass")]
+            if let Some(glass) = glass {
+                glass.draw(&mut pass);
+            }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
+            // vs_opaque_quad indexes backwards from the end of the *whole* scene.
+            let count = scene.quads.len();
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
+                instance_range(count - quads.end..count - quads.start),
                 &mut pass,
             );
 
-            let viewport_width = size.width.0 as f32;
-            let viewport_height = size.height.0 as f32;
-            let mut quad_cursor: u32 = 0;
-            let mut path_tile_cursor = 0;
-            for batch in scene.batches() {
+            let [viewport_width, viewport_height] = frame.globals.viewport_size;
+            let mut quad_cursor = quads.start as u32;
+            for batch in batches {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -1657,14 +1792,12 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            if let Some(queries) = queries {
+            debug_assert_eq!(quad_cursor as usize, quads.end);
+            if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_ending(&mut pass);
             }
         }
-
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        frame.path_tile_cursor = path_tile_cursor;
         Ok(())
     }
 
@@ -2977,7 +3110,10 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "bench-support"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "bench-support", feature = "experimental-glass")
+    ))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3089,7 +3225,317 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        #[cfg(feature = "experimental-glass")]
+        assert!(renderer.core.glass_pass.is_none());
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "experimental-glass"))]
+    mod glass {
+        use super::*;
+        use gpui::{ExperimentalGlass, GlassMaterial, black, blue, px, red, rgb, white};
+
+        fn lens(x: f32, width: f32) -> ExperimentalGlass {
+            let bounds = solid_quad(x, 0., width, 96., black()).bounds;
+            ExperimentalGlass {
+                bounds,
+                corner_radii: Corners::default(),
+                fusion: None,
+                content_mask: ContentMask { bounds },
+                opacity: 1.,
+                scale_factor: 1.,
+                contact: bounds.center(),
+                highlight: 0.,
+                pressure: 0.,
+                quad_count: 0,
+                material: GlassMaterial {
+                    depth: px(24.),
+                    frost: px(0.),
+                    refraction: 0.,
+                    dispersion: 0.,
+                    rim: 0.,
+                    specular: 0.,
+                    tint: None,
+                    fallback: black(),
+                    interaction: None,
+                },
+            }
+        }
+
+        // The ordinary headless API clears to opaque black. Exercise the
+        // optical passes on a transparent target and inspect associated BGRA.
+        fn render(
+            renderer: &mut WgpuHeadlessRenderer,
+            prefix: &Scene,
+            lenses: &[ExperimentalGlass],
+        ) -> Result<gpui::BgraImage> {
+            let size = device_size(128, 96);
+            renderer.ensure_render_target(size)?;
+            let core = &mut renderer.core;
+            core.prepare_glass(size, lenses)?;
+            let backdrop = core.glass_pass.as_ref().unwrap().backdrop().clone();
+            core.render_frame(prefix, &backdrop, size, wgpu::Color::TRANSPARENT, None)?;
+            let optics = core.glass_pass.as_ref().unwrap();
+            let resources = core.resources();
+            let mut encoder = resources.device.create_command_encoder(&Default::default());
+            for index in 0..lenses.len() {
+                let (view, draw) = optics.begin_lens(
+                    &mut encoder,
+                    index,
+                    &renderer.render_target.as_ref().unwrap().view,
+                );
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: draw.load_op(),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &core.depth_texture.as_ref().unwrap().view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                draw.draw(&mut pass);
+            }
+            resources.queue.submit([encoder.finish()]);
+            renderer.read_image()
+        }
+
+        #[test]
+        fn final_optics_are_scissored_to_the_visible_mask() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let size = device_size(128, 96);
+            renderer.ensure_render_target(size)?;
+            let mut last = lens(40., 80.);
+            last.content_mask.bounds = solid_quad(30., 42.25, 34.75, 64., black()).bounds;
+            renderer.core.prepare_glass(size, &[lens(0., 48.), last])?;
+            let mut encoder = renderer
+                .context
+                .device
+                .create_command_encoder(&Default::default());
+            let optics = renderer.core.glass_pass.as_ref().unwrap();
+            let frame = &renderer.render_target.as_ref().unwrap().view;
+            let (_, draw) = optics.begin_lens(&mut encoder, 1, frame);
+            // The shader's clip check alone would give identical pixels but
+            // still invoke the optics shader everywhere on the surface.
+            assert_eq!(draw.optics_rect(), (40, 42, 25, 54));
+            Ok(())
+        }
+
+        #[test]
+        fn final_mask_matches_full_optics_and_preserves_the_transparent_backdrop() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let size = device_size(128, 96);
+            renderer.ensure_render_target(size)?;
+            renderer.core.rebuild_pipelines(
+                renderer.core.target_format,
+                wgpu::CompositeAlphaMode::PreMultiplied,
+            );
+            let mut prefix = Scene::default();
+            prefix.insert_primitive(solid_quad(0., 0., 128., 48., gpui::rgba(0x84c21080).into()));
+            prefix.insert_primitive(solid_quad(59., 0., 1., 96., white()));
+            prefix.insert_primitive(solid_quad(96., 56., 32., 40., blue()));
+            prefix.finish();
+            renderer.core.render_frame(
+                &prefix,
+                &renderer.render_target.as_ref().unwrap().view,
+                size,
+                wgpu::Color::TRANSPARENT,
+                None,
+            )?;
+            let plain = renderer.read_image()?;
+            assert_eq!(plain.pixels()[0][3], 128);
+
+            let mut glass = lens(0., 128.);
+            glass.material.frost = px(8.);
+            glass.material.refraction = 1.;
+            glass.material.tint = Some(red());
+            let full = render(&mut renderer, &prefix, std::slice::from_ref(&glass))?;
+            // Sample the stripe just outside this fractional clip, without
+            // moving the lens center or introducing a bevel at the clip.
+            glass.content_mask.bounds = solid_quad(60.25, 22.75, 8.5, 54., black()).bounds;
+            let masked = render(&mut renderer, &prefix, &[glass])?;
+            for (index, pixel) in masked.pixels().iter().enumerate() {
+                let (x, y) = (index % 128, index / 128);
+                let expected = if (60..69).contains(&x) && (23..77).contains(&y) {
+                    &full
+                } else {
+                    &plain
+                };
+                assert_eq!(*pixel, expected.pixels()[index], "at ({x}, {y})");
+            }
+            assert!(
+                masked.pixels()[64 * 128 + 60][1] > 0,
+                "frost missed the white stripe outside the mask"
+            );
+
+            let offscreen = render(&mut renderer, &prefix, &[lens(144., 32.)])?;
+            assert!(offscreen == plain, "empty final scissor lost the backdrop");
+            Ok(())
+        }
+
+        #[test]
+        fn additional_lenses_reuse_one_snapshot() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let prefix = Scene::default();
+            let lenses = std::array::from_fn::<_, 9, _>(|_| lens(0., 32.));
+            let textures = |renderer: &WgpuHeadlessRenderer| {
+                let optics = renderer.core.glass_pass.as_ref().unwrap();
+                (
+                    optics.backdrop().texture().clone(),
+                    optics.snapshot().cloned(),
+                )
+            };
+            render(&mut renderer, &prefix, &lenses[..1])?;
+            let (backdrop, snapshot) = textures(&renderer);
+            assert!(snapshot.is_none());
+            render(&mut renderer, &prefix, &lenses[..2])?;
+            let pair = textures(&renderer);
+            assert!(pair.0 == backdrop, "reallocated the backdrop");
+            assert!(pair.1.is_some());
+            render(&mut renderer, &prefix, &lenses)?;
+            assert!(
+                textures(&renderer) == pair,
+                "reallocated intermediate textures"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn compound_alpha_is_applied_once_and_distant_lobes_use_local_regions() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let mut group = lens(0., 24.);
+            group.content_mask = lens(0., 128.).content_mask;
+            group.material.tint = Some(red());
+            group.opacity = 0.5;
+            group.fusion = Some(std::rc::Rc::new(gpui::GlassFusion {
+                distance: ScaledPixels(16.),
+                companions: [16., 44., 104.].map(|x| gpui::GlassMember {
+                    bounds: lens(x, 24.).bounds,
+                    radius: ScaledPixels(10.),
+                    ..Default::default()
+                }),
+            }));
+            let prefix = Scene::default();
+            let image = render(&mut renderer, &prefix, std::slice::from_ref(&group))?;
+            let optics = renderer.core.glass_pass.as_ref().unwrap();
+            assert!(optics.snapshot().is_none());
+            let mut encoder = renderer
+                .context
+                .device
+                .create_command_encoder(&Default::default());
+            let frame = &renderer.render_target.as_ref().unwrap().view;
+            let (_, draw) = optics.begin_lens(&mut encoder, 0, frame);
+            assert_eq!(draw.optics_rect(), (0, 0, 77, 96));
+            let pixel = |x: usize| image.pixels()[128 * 48 + x];
+            for x in [4, 20, 42, 60, 116] {
+                assert_eq!(pixel(x), [0, 0, 45, 45], "coverage at {x}");
+            }
+            assert_eq!(pixel(84), [0; 4]);
+
+            // As an intermediate lens, copy both footprints before drawing.
+            let intermediate = render(&mut renderer, &prefix, &[group.clone(), lens(144., 8.)])?;
+            assert!(image == intermediate);
+            // Both controls can be clipped out while their bridge is visible.
+            group.content_mask = lens(41., 2.).content_mask;
+            let neck = render(&mut renderer, &prefix, &[group])?;
+            for x in 0..128 {
+                let expected = if (41..43).contains(&x) {
+                    pixel(x)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(neck.pixels()[128 * 48 + x], expected, "clip at {x}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn overlapping_lenses_composite_distinct_uniforms_in_one_submission() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let mut first = lens(0., 96.);
+            first.corner_radii.top_left = ScaledPixels(12.);
+            first.material.tint = Some(red());
+            first.opacity = 0.5;
+            let mut second = lens(16., 64.);
+            second.material.tint = Some(blue());
+            second.content_mask.bounds = lens(24., 32.).bounds;
+            let mut third = lens(40., 88.);
+            third.material.tint = Some(rgb(0x00ff00).into());
+            let image = render(&mut renderer, &Scene::default(), &[first, second, third])?;
+            let pixel = |x: usize| image.pixels()[128 * 48 + x];
+            // 35% tint, composited in order, with half opacity on the first lens.
+            assert_eq!(image.pixels()[0], [0; 4]);
+            assert_eq!(pixel(20), [0, 0, 45, 45]);
+            assert_eq!(pixel(32), [89, 0, 29, 118]);
+            assert_eq!(pixel(48), [58, 89, 19, 166]);
+            assert_eq!(pixel(100), [0, 89, 0, 89]);
+            Ok(())
+        }
+
+        #[test]
+        fn frost_spreads_coverage_smoothly_across_the_clip_boundary() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let mut prefix = Scene::default();
+            prefix.insert_primitive(solid_quad(59., 0., 1., 96., white()));
+            prefix.finish();
+            let mut frosted = lens(0., 128.);
+            frosted.content_mask.bounds = lens(60., 8.).bounds;
+            frosted.material.frost = px(8.);
+            let image = render(&mut renderer, &prefix, &[frosted, lens(0., 128.)])?;
+            let row = &image.pixels()[128 * 48..][..128];
+            assert_eq!(row[59], [255; 4]);
+            assert_eq!(row[68], [0; 4]);
+            // Even a single-pixel stroke just outside the clip should diffuse
+            // through the whole strip, not reappear in isolated sharp copies.
+            let strip = &row[60..68];
+            assert!((18..30).contains(&strip[0][3]), "{strip:?}");
+            assert!(
+                strip.iter().all(|p| p[3] > 0 && *p == [p[3]; 4]),
+                "{strip:?}"
+            );
+            assert!(
+                strip
+                    .windows(2)
+                    .all(|pair| pair[0][3].abs_diff(pair[1][3]) <= 5),
+                "{strip:?}"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn dispersion_preserves_refracted_coverage_on_transparent_paint() -> Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let mut prefix = Scene::default();
+            prefix.insert_primitive(solid_quad(0., 0., 128., 48., black()));
+            prefix.insert_primitive(solid_quad(36., 0., 2., 96., white()));
+            prefix.finish();
+            let mut glass = lens(0., 128.);
+            glass.material.dispersion = 1.;
+            let flat = render(&mut renderer, &prefix, std::slice::from_ref(&glass))?;
+            let pixel = |image: &gpui::BgraImage, x: usize| image.pixels()[128 * 64 + x];
+            assert_eq!(pixel(&flat, 35), [0; 4]);
+            assert_eq!(pixel(&flat, 37), [255; 4]);
+            glass.material.refraction = 1.;
+            let prism = render(&mut renderer, &prefix, &[glass])?;
+            assert_eq!(pixel(&prism, 35), [255; 4]);
+            assert_eq!(pixel(&prism, 37), [0; 4]);
+            let fringe = prism.pixels()[128 * 32 + 34];
+            assert!(fringe[0] > fringe[2] + 40, "{fringe:?}");
+            for &[b, g, r, a] in prism.pixels() {
+                assert!(b <= a && g <= a && r <= a);
+            }
+            Ok(())
+        }
     }
 
     #[test]

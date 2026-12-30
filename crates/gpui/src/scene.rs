@@ -2,6 +2,11 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+#[cfg(feature = "experimental-glass")]
+mod experimental_glass;
+
+#[cfg(feature = "experimental-glass")]
+pub use experimental_glass::{ExperimentalGlass, GlassFusion, GlassMember};
 
 use bounds_tree::BoundsTree;
 use schemars::JsonSchema;
@@ -66,6 +71,13 @@ impl PaddedBool32 {
     }
 }
 
+#[derive(Default)]
+struct PendingLayer {
+    current: Layer,
+    #[cfg(feature = "experimental-glass")]
+    before_glass: Vec<(Layer, ExperimentalGlass)>,
+}
+
 struct Layer {
     primitives: SmallVec<[Range<usize>; 1]>,
     bounds: Bounds<ScaledPixels>,
@@ -76,6 +88,18 @@ struct Layer {
     has_native_view: bool,
 }
 
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            primitives: SmallVec::new(),
+            bounds: Bounds::default(),
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::NativeView,
+            has_native_view: false,
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -83,7 +107,13 @@ pub struct Scene {
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
-    layers: VecDeque<Layer>,
+    layers: VecDeque<PendingLayer>,
+    #[cfg(feature = "experimental-glass")]
+    glass: Vec<ExperimentalGlass>,
+    /// The last draw order before each lens. The final entry also offsets
+    /// local orders from the current bounds tree into the full frame.
+    #[cfg(feature = "experimental-glass")]
+    glass_orders: Vec<DrawOrder>,
     /// First-seen `(NativeViewId, HitboxId)` pairs in exact paint order, used by
     /// `keep_first_painted_native_views` when a native view is painted more than once.
     native_view_paint_order: SmallVec<[(NativeViewId, HitboxId); 4]>,
@@ -109,6 +139,11 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
+        #[cfg(feature = "experimental-glass")]
+        {
+            self.glass.clear();
+            self.glass_orders.clear();
+        }
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -163,13 +198,7 @@ impl Scene {
 
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
-        self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
-            bounds: Bounds::default(),
-            max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
-        });
+        self.layers.push_back(PendingLayer::default());
     }
 
     pub fn pop_layer(&mut self) {
@@ -177,7 +206,12 @@ impl Scene {
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
             while let Some(layer) = self.layers.pop_front() {
-                self.insert_layer(layer, &layer_primitives);
+                #[cfg(feature = "experimental-glass")]
+                for (part, glass) in layer.before_glass {
+                    self.insert_layer(part, &layer_primitives);
+                    self.apply_glass_barrier(glass);
+                }
+                self.insert_layer(layer.current, &layer_primitives);
             }
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
@@ -266,7 +300,7 @@ impl Scene {
                 .push((native_view.id, native_view.hitbox_id));
         }
         if let Some(&layer) = self.layer_stack.last() {
-            let layer = &mut self.layers[layer];
+            let layer = &mut self.layers[layer].current;
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
@@ -288,6 +322,8 @@ impl Scene {
 
     #[inline]
     fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
+        #[cfg(feature = "experimental-glass")]
+        let order = self.glass_orders.last().copied().unwrap_or(0) + order;
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
@@ -334,6 +370,11 @@ impl Scene {
                 }
                 PaintOperation::AnimatedSprite(sprite, animation) => {
                     self.insert_animated_sprite(*sprite, *animation);
+                    operations = rest;
+                }
+                #[cfg(feature = "experimental-glass")]
+                PaintOperation::ExperimentalGlass(glass) => {
+                    self.insert_experimental_glass(glass.clone());
                     operations = rest;
                 }
                 PaintOperation::FlatLayer(header) => {
@@ -446,25 +487,55 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        self.batches_between(None, None)
+    }
+
+    fn batches_between(
+        &self,
+        after: Option<DrawOrder>,
+        through: Option<DrawOrder>,
+    ) -> BatchIterator<'_> {
+        // Slice before batching: adjacent draws of the same kind can coalesce
+        // across orders. The indices in a batch always refer to the full frame.
+        macro_rules! range {
+            ($field:ident) => {{
+                let items = &self.$field;
+                let split = |order| items.partition_point(|item| item.order <= order);
+                after.map_or(0, split)..through.map_or(items.len(), split)
+            }};
+        }
+        let shadows = range!(shadows);
+        let quads = range!(quads);
+        let paths = range!(paths);
+        let underlines = range!(underlines);
+        let monochrome_sprites = range!(monochrome_sprites);
+        let subpixel_sprites = range!(subpixel_sprites);
+        let polychrome_sprites = range!(polychrome_sprites);
+        let surfaces = range!(surfaces);
+        let native_views = range!(native_views);
         BatchIterator {
-            shadows_start: 0,
-            shadows_iter: self.shadows.iter().peekable(),
-            quads_start: 0,
-            quads_iter: self.quads.iter().peekable(),
-            paths_start: 0,
-            paths_iter: self.paths.iter().peekable(),
-            underlines_start: 0,
-            underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
-            subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
-            polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
-            surfaces_start: 0,
-            surfaces_iter: self.surfaces.iter().peekable(),
-            native_views_start: 0,
-            native_views_iter: self.native_views.iter().peekable(),
+            shadows_start: shadows.start,
+            shadows_iter: self.shadows[shadows].iter().peekable(),
+            quads_start: quads.start,
+            quads_iter: self.quads[quads].iter().peekable(),
+            paths_start: paths.start,
+            paths_iter: self.paths[paths].iter().peekable(),
+            underlines_start: underlines.start,
+            underlines_iter: self.underlines[underlines].iter().peekable(),
+            monochrome_sprites_start: monochrome_sprites.start,
+            monochrome_sprites_iter: self.monochrome_sprites[monochrome_sprites]
+                .iter()
+                .peekable(),
+            subpixel_sprites_start: subpixel_sprites.start,
+            subpixel_sprites_iter: self.subpixel_sprites[subpixel_sprites].iter().peekable(),
+            polychrome_sprites_start: polychrome_sprites.start,
+            polychrome_sprites_iter: self.polychrome_sprites[polychrome_sprites]
+                .iter()
+                .peekable(),
+            surfaces_start: surfaces.start,
+            surfaces_iter: self.surfaces[surfaces].iter().peekable(),
+            native_views_start: native_views.start,
+            native_views_iter: self.native_views[native_views].iter().peekable(),
         }
     }
 }
@@ -577,6 +648,8 @@ pub(crate) struct FlatLayerHeader {
 pub(crate) enum PaintOperation<C = ()> {
     Primitive(Primitive),
     AnimatedSprite(MonochromeSprite, SpriteAnimation),
+    #[cfg(feature = "experimental-glass")]
+    ExperimentalGlass(ExperimentalGlass),
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
@@ -975,6 +1048,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     ),
     allow(dead_code)
 )]
+#[cfg_attr(test, derive(PartialEq))]
 #[allow(missing_docs)]
 pub enum PrimitiveBatch {
     Shadows(Range<usize>),
@@ -1437,6 +1511,115 @@ mod tests {
                 .collect(),
             scene.native_views.iter().map(|view| view.order).collect(),
         ]
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    fn glass(x: f32) -> ExperimentalGlass {
+        ExperimentalGlass {
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+            fusion: None,
+            opacity: 1.,
+            scale_factor: 1.,
+            material: crate::liquid_glass(),
+            contact: Point::default(),
+            highlight: 0.,
+            pressure: 0.,
+            quad_count: 0,
+        }
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    #[test]
+    fn glass_segments_follow_layer_order_with_frame_global_ranges() {
+        use PrimitiveBatch::{Quads, Underlines};
+
+        let mut scene = Scene::default();
+        // Force a second draw order in the prefix.
+        scene.insert_primitive(underline(0.));
+        scene.insert_primitive(quad(0.));
+        scene.push_layer();
+        scene.push_layer();
+        scene.insert_primitive(quad(2.));
+        scene.push_layer();
+        scene.insert_primitive(quad(4.)); // Already painted, but above the lens.
+        scene.insert_experimental_glass(glass(40.));
+        scene.insert_primitive(quad(5.));
+        scene.pop_layer();
+        scene.insert_experimental_glass(glass(20.));
+        scene.insert_primitive(quad(3.));
+        scene.pop_layer();
+        scene.insert_primitive(quad(1.)); // Painted later, but below the lens.
+        scene.insert_experimental_glass(glass(10.));
+        scene.push_layer();
+        scene.insert_primitive(quad(20.)); // Disjoint, but potentially sampled.
+        scene.insert_primitive(underline(20.));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(
+            scene
+                .experimental_glass()
+                .iter()
+                .map(|g| (g.bounds, g.quad_count))
+                .collect::<Vec<_>>(),
+            [(square(10.), 2), (square(20.), 3), (square(40.), 5)]
+        );
+        assert_eq!(
+            scene.quads.iter().map(|q| q.bounds).collect::<Vec<_>>(),
+            [0., 1., 2., 3., 4., 5., 20.].map(square)
+        );
+        let segment = |index| scene.batches_for_glass_segment(index).collect::<Vec<_>>();
+        assert_eq!(segment(0), [Underlines(0..1), Quads(0..2)]);
+        assert_eq!(segment(1), [Quads(2..3)]);
+        assert_eq!(segment(2), [Quads(3..5)]);
+        assert_eq!(segment(3), [Quads(5..7), Underlines(1..2)]);
+        assert_eq!(
+            scene.batches().collect::<Vec<_>>(),
+            [Underlines(0..1), Quads(0..7), Underlines(1..2)]
+        );
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    #[test]
+    fn glass_keeps_empty_segments_and_resets_between_frames() {
+        let mut scene = Scene::default();
+        scene.insert_experimental_glass(glass(0.));
+        scene.insert_primitive(quad(0.));
+        scene.push_layer();
+        scene.insert_experimental_glass(glass(1.));
+        scene.insert_experimental_glass(glass(2.));
+        scene.insert_primitive(quad(20.));
+        scene.insert_experimental_glass(glass(3.));
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(
+            scene
+                .experimental_glass()
+                .iter()
+                .map(|g| g.quad_count)
+                .collect::<Vec<_>>(),
+            [0, 1, 1, 2]
+        );
+        for index in [0, 2, 4] {
+            assert!(scene.batches_for_glass_segment(index).next().is_none());
+        }
+        for (index, range) in [(1, 0..1), (3, 1..2)] {
+            assert_eq!(
+                scene.batches_for_glass_segment(index).collect::<Vec<_>>(),
+                [PrimitiveBatch::Quads(range)]
+            );
+        }
+
+        scene.clear();
+        scene.insert_primitive(quad(10.));
+        scene.finish();
+        assert!(scene.experimental_glass().is_empty());
+        assert_eq!(scene.quads[0].order, 1);
+        assert!(scene.batches_for_glass_segment(0).eq(scene.batches()));
     }
 
     #[test]

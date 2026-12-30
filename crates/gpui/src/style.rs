@@ -283,7 +283,7 @@ pub struct Style {
     /// The relative rate at which this item shrinks when it is contracting to fit into space, 1.0 is the default value, and this value must be positive.
     pub flex_shrink: f32,
 
-    /// The fill color of this element
+    /// The background fill of this element
     pub background: Option<Fill>,
 
     /// The border color of this element
@@ -764,6 +764,9 @@ impl Default for Style {
 pub enum Fill {
     /// A solid color fill.
     Color(Background),
+    /// A glass background that samples earlier paint in the same window.
+    #[cfg(feature = "experimental-glass")]
+    Glass(crate::GlassMaterial),
 }
 
 impl Fill {
@@ -773,6 +776,8 @@ impl Fill {
     pub fn color(&self) -> Option<Background> {
         match self {
             Fill::Color(color) => Some(*color),
+            #[cfg(feature = "experimental-glass")]
+            Fill::Glass(_) => None,
         }
     }
 }
@@ -798,6 +803,13 @@ impl From<Rgba> for Fill {
 impl From<Background> for Fill {
     fn from(background: Background) -> Self {
         Self::Color(background)
+    }
+}
+
+#[cfg(feature = "experimental-glass")]
+impl From<crate::GlassMaterial> for Fill {
+    fn from(material: crate::GlassMaterial) -> Self {
+        Self::Glass(material)
     }
 }
 

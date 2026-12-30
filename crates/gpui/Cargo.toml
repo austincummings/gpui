@@ -55,6 +55,9 @@ inspector = ["gpui_macros/inspector"]
 leak-detection = []
 # `PlatformHeadlessRenderer`, which renderer tests and benchmarks draw scenes with.
 headless-renderer = []
+experimental-glass = []
+# Enabled by renderers that can read a window's backdrop for glass materials.
+experimental-glass-renderer = ["experimental-glass"]
 font-kit = []
 wayland = []
 x11 = []

@@ -950,6 +950,15 @@ impl Frame {
         }
     }
 
+    #[cfg(feature = "experimental-glass")]
+    fn insert_experimental_glass(&mut self, glass: crate::ExperimentalGlass) {
+        if self.records.is_at_root() {
+            self.scene.insert_experimental_glass(glass);
+        } else {
+            self.records.insert_experimental_glass(glass);
+        }
+    }
+
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.records.push_debug_bounds(selector, bounds);
@@ -5294,6 +5303,51 @@ impl Window {
             border_style: quad.border_style,
         };
         self.insert_quad(quad);
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    pub(crate) fn paint_glass(
+        &mut self,
+        paint: crate::glass::GlassPaint,
+        corner_radii: Corners<Pixels>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let crate::glass::GlassPaint {
+            bounds,
+            material,
+            contact,
+            highlight,
+            pressure,
+            fusion,
+        } = paint;
+        let opacity = self.element_opacity().clamp(0., 1.);
+        // Preserve subpixel movement during an elastic transition or fusion.
+        let snapped_bounds = if material.interaction.is_some() || fusion.is_some() {
+            bounds.scale(self.scale_factor())
+        } else {
+            self.snap_bounds(bounds)
+        };
+        let content_mask = self.snapped_content_mask();
+        if opacity == 0. || opacity.is_nan() {
+            return;
+        }
+        let glass = crate::ExperimentalGlass {
+            bounds: snapped_bounds,
+            corner_radii: self.snap_corner_radii(corner_radii, bounds.size, snapped_bounds.size),
+            fusion,
+            content_mask,
+            opacity,
+            scale_factor: self.scale_factor(),
+            material,
+            contact: contact.scale(self.scale_factor()),
+            highlight,
+            pressure,
+            quad_count: 0,
+        };
+        if glass.visible_regions().next().is_some() {
+            self.rendered_frame.insert_experimental_glass(glass);
+        }
     }
 
     fn insert_quad(&mut self, quad: Quad) {
@@ -11934,6 +11988,472 @@ mod tests {
             for quad in rounded {
                 assert_eq!(quad.corner_radii, expected);
             }
+        });
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    #[gpui::test]
+    fn glass_paints_between_shadows_before_children_and_border(cx: &mut TestAppContext) {
+        use crate::{BoxShadow, PrimitiveBatch};
+
+        let mut cx = cx.add_empty_window();
+        let mut material = crate::liquid_glass().clear().fallback(crate::blue());
+        material.frost = px(f32::NAN); // Direct field writes must also be safe to paint.
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            div().size_full().opacity(0.5).child(
+                div()
+                    .size_full()
+                    .rounded_xl()
+                    .material(material)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(1.), crate::black()),
+                        BoxShadow::new(px(1.), px(0.), crate::black()).inset(),
+                    ])
+                    .border_1()
+                    .border_color(crate::red())
+                    .child(div().size_full().bg(crate::green())),
+            )
+        });
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            let child = scene
+                .quads
+                .iter()
+                .position(|quad| quad.background.solid == crate::green().opacity(0.5))
+                .unwrap();
+            assert_eq!(
+                scene.quads.last().unwrap().border_color,
+                crate::red().opacity(0.5)
+            );
+            assert_eq!(scene.shadows.len(), 2);
+            assert!(!scene.shadows[0].inset.as_bool());
+            assert!(scene.shadows[1].inset.as_bool());
+            if cfg!(all(
+                feature = "experimental-glass-renderer",
+                any(target_os = "linux", target_os = "freebsd")
+            )) {
+                let [glass] = scene.experimental_glass() else {
+                    panic!("expected one lens")
+                };
+                assert_eq!(glass.material, material.frost(px(0.)));
+                assert_eq!(glass.opacity, 0.5);
+                assert_eq!(glass.quad_count, 0);
+                assert_eq!(child, 0);
+                assert_eq!(
+                    scene.batches_for_glass_segment(0).collect::<Vec<_>>(),
+                    [PrimitiveBatch::Shadows(0..1)]
+                );
+                assert_eq!(
+                    scene.batches_for_glass_segment(1).next(),
+                    Some(PrimitiveBatch::Shadows(1..2))
+                );
+            } else {
+                assert!(scene.experimental_glass().is_empty());
+                assert!(child > 0);
+                assert!(
+                    scene.quads[..child]
+                        .iter()
+                        .all(|quad| quad.background.solid == crate::blue().opacity(0.5))
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    #[gpui::test]
+    fn glass_container_respects_layout_and_paint_boundaries(cx: &mut TestAppContext) {
+        use crate::{glass_container, liquid_glass};
+
+        let mut cx = cx.add_empty_window();
+        cx.simulate_scale_factor_change(1.25);
+        let material = liquid_glass().clear().fallback(crate::red());
+        let lens = || div().size(px(32.)).rounded_full().material(material);
+        cx.draw(Point::default(), size(px(400.), px(100.)), |_, _| {
+            glass_container()
+                .flex()
+                .gap(px(8.))
+                .size_full()
+                .opacity(0.5)
+                .child(lens().child(lens().size(px(12.))))
+                .child(lens().id("second"))
+                .child(div().size(px(2.)).bg(crate::white()))
+                .child(lens())
+                .child(lens().opacity(0.01))
+                .child(lens())
+                .child(lens().material(material.tint(crate::blue())))
+                .child(lens().opacity(0.))
+        });
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            if !crate::glass::SUPPORTED {
+                assert!(scene.experimental_glass().is_empty());
+                assert!(
+                    scene
+                        .quads
+                        .iter()
+                        .any(|q| q.background.solid == crate::red().opacity(0.5))
+                );
+                return;
+            }
+            let [pair, nested, after_ink, fading, opaque, tinted] = scene.experimental_glass()
+            else {
+                panic!("only the first two direct fills should share a backdrop")
+            };
+            let group = pair.fusion.as_ref().unwrap();
+            assert_eq!(pair.opacity, 0.5);
+            assert_eq!(group.distance, ScaledPixels(25.));
+            assert_eq!(group.companions[0].bounds.left(), ScaledPixels(50.));
+            assert_eq!(group.companions[0].radius, ScaledPixels(20.));
+            assert!(group.companions[1].bounds.is_empty());
+            assert!(nested.fusion.is_none());
+            assert!(after_ink.quad_count > nested.quad_count);
+            assert_eq!(fading.opacity, 0.005);
+            assert_eq!(opaque.opacity, 0.5);
+            assert_eq!(tinted.material.tint, Some(crate::blue()));
+        });
+    }
+
+    #[cfg(all(
+        feature = "experimental-glass-renderer",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
+    #[gpui::test]
+    fn glass_container_connects_through_a_later_sibling(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        // The third sibling closes the gap between the first two. The next
+        // pair is a separate surface, not a fifth member or an omitted fill.
+        cx.draw(Point::default(), size(px(320.), px(60.)), |_, _| {
+            crate::glass_container()
+                .size_full()
+                .children([0., 80., 40., 200., 240.].map(|left| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .size(px(32.))
+                        .rounded_full()
+                        .material(crate::liquid_glass())
+                }))
+        });
+        cx.update(|window, _| {
+            let [trio, pair] = window.rendered_frame.scene.experimental_glass() else {
+                panic!("expected a joined trio followed by a separate pair");
+            };
+            let companions = |lens: &crate::ExperimentalGlass| {
+                lens.fusion
+                    .as_ref()
+                    .unwrap()
+                    .companions
+                    .iter()
+                    .filter(|m| !m.bounds.is_empty())
+                    .count()
+            };
+            assert_eq!(companions(trio), 2);
+            assert_eq!(companions(pair), 1);
+        });
+    }
+
+    #[cfg(all(
+        feature = "experimental-glass-renderer",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
+    #[gpui::test]
+    fn cached_glass_container_tracks_the_second_child(cx: &mut TestAppContext) {
+        use crate::{Modifiers, glass_container, liquid_glass};
+
+        let (root, mut cx) = cx.add_window_view(|_, cx| {
+            let controls = fn_view(cx, |_, _| {
+                glass_container()
+                    .id("pair")
+                    .fusion_distance(px(32.))
+                    .size_full()
+                    .flex()
+                    .gap(px(8.))
+                    .children(["a", "b"].map(|id| {
+                        div()
+                            .id(id)
+                            .size(px(48.))
+                            .rounded_full()
+                            .material(liquid_glass().clear().interactive())
+                            .on_click(|_, _, _| {})
+                    }))
+                    .into_any_element()
+            });
+            FnView(Box::new(move |_, _| cached_box(&controls, 120.)))
+        });
+        let pair = |cx: &mut crate::VisualTestContext| {
+            cx.run_until_parked_with_frame();
+            cx.update(|window, _| {
+                let [lens] = window.rendered_frame.scene.experimental_glass() else {
+                    panic!("expected one compound lens")
+                };
+                assert_eq!(lens.pressure, 0., "a press leaked into the first child");
+                lens.fusion.clone().expect("missing companion")
+            })
+        };
+        let mods = Modifiers::none();
+        let over = point(px(84.), px(24.));
+        let away = point(px(200.), px(200.));
+        cx.simulate_mouse_move(away, None, mods);
+        let rest = pair(&mut cx);
+        root.update(&mut cx, |_, cx| cx.notify());
+        assert!(
+            Rc::ptr_eq(&rest, &pair(&mut cx)),
+            "expected actual cached replay"
+        );
+        cx.simulate_mouse_move(over, None, mods);
+        cx.simulate_mouse_down(over, MouseButton::Left, mods);
+        pair(&mut cx);
+        cx.advance_clock(Duration::from_millis(100));
+        let pressed = pair(&mut cx).companions[0];
+        assert!(pressed.pressure > 0. && pressed.highlight > 0.);
+        assert!(pressed.bounds.size.height < rest.companions[0].bounds.size.height);
+        cx.simulate_mouse_up(away, MouseButton::Left, mods);
+        pair(&mut cx);
+        cx.advance_clock(Duration::from_secs(2));
+        let released = pair(&mut cx).companions[0];
+        assert_eq!(released.pressure, 0.);
+        assert_eq!(released.bounds, rest.companions[0].bounds);
+        assert_eq!(
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx)),
+            0
+        );
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    #[gpui::test]
+    fn glass_group_uses_local_geometry_and_one_paint_point(cx: &mut TestAppContext) {
+        use crate::{GlassShape, glass_group, liquid_glass};
+
+        let mut cx = cx.add_empty_window();
+        cx.platform_window().simulate_scale_factor_change(1.25);
+        cx.draw(Point::default(), size(px(256.), px(128.)), |_, _| {
+            let shape = |x| {
+                GlassShape::new(
+                    Bounds::new(point(px(x), px(4.)), size(px(40.), px(32.))),
+                    px(100.),
+                )
+            };
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(12.))
+                    .size(px(160.))
+                    .opacity(0.5)
+                    .child(
+                        glass_group(
+                            liquid_glass().fallback(crate::blue()),
+                            [shape(f32::NAN), shape(4.), shape(56.), shape(108.)],
+                        )
+                        .fusion_distance(px(16.)),
+                    ),
+            )
+        });
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            if crate::glass::SUPPORTED {
+                let [lens] = scene.experimental_glass() else {
+                    panic!("expected one group")
+                };
+                assert_eq!(lens.opacity, 0.5);
+                assert_eq!(
+                    lens.bounds.origin,
+                    point(ScaledPixels(15.), ScaledPixels(20.))
+                );
+                let group = lens.fusion.as_ref().unwrap();
+                assert_eq!(group.distance, ScaledPixels(20.));
+                let [second, third, end] = group.companions;
+                assert_eq!(second.bounds.left(), ScaledPixels(80.));
+                assert_eq!(third.bounds.left(), ScaledPixels(145.));
+                assert_eq!(third.radius, ScaledPixels(20.));
+                assert!(end.bounds.is_empty());
+            } else {
+                assert!(scene.experimental_glass().is_empty());
+                // A rounded quad may be split into several masked strips.
+                let mut lefts = Vec::new();
+                for quad in &scene.quads {
+                    assert_eq!(quad.background.solid, crate::blue().opacity(0.5));
+                    if quad.corner_radii != Corners::default() {
+                        assert_eq!(quad.corner_radii, Corners::all(ScaledPixels(20.)));
+                        lefts.push(quad.bounds.left());
+                    }
+                }
+                lefts.sort();
+                lefts.dedup();
+                assert_eq!(lefts, [15., 80., 145.].map(ScaledPixels));
+            }
+        });
+    }
+
+    #[cfg(all(
+        feature = "experimental-glass-renderer",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
+    #[gpui::test]
+    fn interactive_glass_tracks_input_in_a_cached_view(cx: &mut TestAppContext) {
+        use crate::{
+            KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, VisualTestContext,
+        };
+
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            let lens = fn_view(cx, move |_, _| {
+                div()
+                    .id("lens")
+                    .track_focus(&focus)
+                    .size_full()
+                    .material(crate::liquid_glass().interactive())
+                    .on_click(|_, _, _| {})
+                    .into_any_element()
+            });
+            FnView(Box::new(move |_, _| cached_box(&lens, 100.)))
+        });
+        let frame = |cx: &mut VisualTestContext, ms| {
+            cx.advance_clock(std::time::Duration::from_millis(ms));
+            cx.run_until_parked_with_frame();
+            cx.update(|window, _| window.rendered_frame.scene.experimental_glass()[0].clone())
+        };
+        let left = point(px(10.), px(50.));
+        let right = point(px(90.), px(50.));
+        let away = point(px(200.), px(50.));
+        let mods = Modifiers::none();
+        cx.simulate_mouse_move(away, None, mods);
+        let rest = frame(&mut cx, 0);
+        cx.simulate_mouse_move(left, None, mods);
+        frame(&mut cx, 0);
+        let hover = frame(&mut cx, 50);
+        assert!(hover.bounds.size.width > rest.bounds.size.width);
+        assert!(hover.highlight > 0.);
+        assert_eq!(hover.contact, left.scale(hover.scale_factor));
+        frame(&mut cx, 1500);
+        cx.simulate_mouse_move(right, None, mods);
+        let moved = frame(&mut cx, 0);
+        assert_eq!(moved.contact, right.scale(moved.scale_factor));
+        cx.simulate_mouse_down(right, MouseButton::Left, mods);
+        frame(&mut cx, 0);
+        let pressed = frame(&mut cx, 60);
+        assert!(pressed.pressure > 0. && pressed.pressure < 1.);
+        assert!(pressed.bounds.size.height < moved.bounds.size.height);
+        cx.simulate_mouse_up(away, MouseButton::Left, mods);
+        let interrupted = frame(&mut cx, 0);
+        assert_eq!(interrupted.pressure, pressed.pressure);
+        assert!(
+            frame(&mut cx, 5).pressure > interrupted.pressure,
+            "lost velocity on release"
+        );
+        let settled = frame(&mut cx, 1500);
+        assert_eq!(settled.bounds, rest.bounds);
+        assert_eq!(settled.pressure, 0.);
+        assert_eq!(settled.highlight, 0.);
+        assert_eq!(
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx)),
+            0
+        );
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let keystroke = Keystroke::parse("space").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        let key = frame(&mut cx, 0);
+        assert_eq!(key.pressure, 1.);
+        assert_eq!(
+            key.bounds, rest.bounds,
+            "reduced motion must not deform the lens"
+        );
+        assert_eq!(key.contact, key.bounds.center());
+        cx.simulate_event(KeyUpEvent { keystroke });
+        assert_eq!(frame(&mut cx, 0).pressure, 0.);
+    }
+
+    #[cfg(all(
+        feature = "experimental-glass-renderer",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
+    #[gpui::test]
+    fn glass_replays_snapped_geometry_but_recomputes_the_frame_split(cx: &mut TestAppContext) {
+        use crate::Refineable as _;
+
+        let mut cx = cx.add_empty_window();
+        cx.platform_window().simulate_scale_factor_change(1.25);
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            canvas(
+                |_, window, _| window.record_prepaint(|_| {}).0,
+                |_, record, window, cx| {
+                    let bounds = Bounds::new(point(px(4.2), px(3.7)), size(px(17.3), px(17.3)));
+                    let material = crate::liquid_glass().tint(crate::red());
+                    let style = crate::Style::default().refined(
+                        crate::StyleRefinement::default()
+                            .rounded(px(8.65))
+                            .material(material),
+                    );
+                    let mut paint =
+                        |window: &mut Window, bounds| style.paint(bounds, window, cx, |_, _| {});
+                    let mask = ContentMask {
+                        bounds: Bounds::new(point(px(8.2), px(3.7)), size(px(8.4), px(6.9))),
+                    };
+                    for opacity in [0., f32::NAN] {
+                        window.with_element_opacity(Some(opacity), |window| {
+                            paint(window, bounds);
+                        });
+                    }
+                    paint(window, Bounds::default());
+                    window.with_content_mask(Some(mask), |window| {
+                        paint(window, bounds + point(px(30.), px(0.)));
+                    });
+                    let scene = window.flatten_painted_scene();
+                    assert!(scene.experimental_glass().is_empty());
+
+                    let fill =
+                        |window: &mut Window| window.paint_quad(crate::fill(bounds, crate::red()));
+                    window.record_paint(record, |window| {
+                        window.paint_layer(fill);
+                        window.paint_layer(|window| {
+                            fill(window);
+                            window.with_content_mask(Some(mask), |window| {
+                                window.with_element_opacity(Some(0.5), |window| {
+                                    paint(window, bounds);
+                                });
+                            });
+                        });
+                        window.paint_layer(fill);
+                        paint(window, bounds);
+                    });
+                    let [glass, last] = window.flatten_painted_scene().experimental_glass() else {
+                        panic!("expected both lenses");
+                    };
+                    assert_eq!(glass.quad_count, 2);
+                    assert_eq!(last.quad_count, 3);
+                    assert_eq!(glass.material, material);
+                    assert_eq!(glass.scale_factor, 1.25);
+                    assert_eq!(glass.opacity, 0.5);
+                    let device = |x, y| point(ScaledPixels(x), ScaledPixels(y));
+                    assert_eq!(
+                        glass.bounds,
+                        Bounds::from_corners(device(5., 5.), device(27., 26.))
+                    );
+                    assert_eq!(glass.corner_radii, Corners::all(ScaledPixels(10.5)));
+                    assert_eq!(
+                        glass.content_mask.bounds,
+                        Bounds::from_corners(device(10., 4.), device(21., 14.))
+                    );
+
+                    window.clear_painted_scene();
+                    fill(window);
+                    let frame = &mut window.rendered_frame;
+                    frame.records.flatten_record(record, &mut frame.scene);
+                    let [first, last] = frame.scene.experimental_glass() else {
+                        panic!("expected both lenses on replay")
+                    };
+                    assert_eq!((first.quad_count, last.quad_count), (3, 4));
+                    assert_eq!(first.material, material);
+                    assert_eq!(first.opacity, 0.5);
+                    assert_eq!(frame.scene.quads.len(), 4);
+                },
+            )
         });
     }
 

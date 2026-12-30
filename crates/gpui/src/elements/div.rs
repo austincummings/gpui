@@ -38,6 +38,8 @@ pub fn div() -> Div {
         prepaint_listener: None,
         image_cache: None,
         prepaint_order_fn: None,
+        #[cfg(feature = "experimental-glass")]
+        fusion_distance: None,
     }
 }
 
@@ -53,6 +55,8 @@ pub struct Div {
     prepaint_listener: Option<ElementBox<PrepaintListener>>,
     image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,
+    #[cfg(feature = "experimental-glass")]
+    pub(crate) fusion_distance: Option<Pixels>,
 }
 
 impl Div {
@@ -127,6 +131,14 @@ impl Element for Div {
 
     fn id(&self) -> Option<ElementId> {
         self.interactivity.element_id.clone()
+    }
+
+    #[cfg(feature = "experimental-glass")]
+    fn glass_interactivity<'a>(
+        &'a mut self,
+        hitbox: &'a Self::PrepaintState,
+    ) -> Option<(&'a mut Interactivity, Option<&'a Hitbox>)> {
+        Some((&mut self.interactivity, hitbox.as_ref()))
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -319,6 +331,20 @@ impl Element for Div {
                         return;
                     }
 
+                    #[cfg(feature = "experimental-glass")]
+                    if let Some(distance) = self.fusion_distance
+                        && crate::glass::SUPPORTED
+                        && self.children.len() > 1
+                    {
+                        crate::glass::prepare_children(
+                            self.children
+                                .iter_mut()
+                                .map(|child| child as &mut AnyElement),
+                            distance,
+                            window,
+                            cx,
+                        );
+                    }
                     for child in &mut self.children {
                         child.paint(window, cx);
                     }

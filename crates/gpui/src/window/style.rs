@@ -1,6 +1,6 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
-use crate::{App, Bounds, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad};
+use crate::{App, Bounds, Edges, Fill, Pixels, Style, Window, color::BackgroundTag, quad};
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in
@@ -18,6 +18,24 @@ impl Style {
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        self.paint_with_state(
+            bounds,
+            window,
+            cx,
+            #[cfg(feature = "experimental-glass")]
+            None,
+            continuation,
+        );
+    }
+
+    pub(crate) fn paint_with_state(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        #[cfg(feature = "experimental-glass")] glass: Option<crate::glass::GlassPaint>,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
         #[cfg(debug_assertions)]
@@ -38,27 +56,40 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
-            let mut border_color = match background_color {
-                Some(color) => match color.tag {
-                    BackgroundTag::Solid
-                    | BackgroundTag::PatternSlash
-                    | BackgroundTag::Checkerboard => color.solid,
-
-                    BackgroundTag::LinearGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
-                },
-                None => Hsla::default(),
+        let background = match self.background {
+            Some(Fill::Color(color)) => Some(color),
+            #[cfg(feature = "experimental-glass")]
+            Some(Fill::Glass(material)) => {
+                if crate::glass::SUPPORTED {
+                    let paint = glass.unwrap_or_else(|| {
+                        crate::glass::GlassPaint::resting(bounds, material.normalized())
+                    });
+                    let radii = self
+                        .corner_radii
+                        .to_pixels(rem_size)
+                        .clamp_radii_for_quad_size(paint.bounds.size);
+                    window.paint_glass(paint, radii);
+                    None
+                } else {
+                    Some(material.normalized().fallback.into())
+                }
+            }
+            None => None,
+        };
+        if let Some(color) = background
+            && !color.is_transparent()
+        {
+            let mut border_color = match color.tag {
+                BackgroundTag::Solid
+                | BackgroundTag::PatternSlash
+                | BackgroundTag::Checkerboard => color.solid,
+                BackgroundTag::LinearGradient => color.colors[0].color,
             };
             border_color.a = 0.;
             window.paint_quad(quad(
                 bounds,
                 corner_radii,
-                background_color.unwrap_or_default(),
+                color,
                 Edges::default(),
                 border_color,
                 self.border_style,

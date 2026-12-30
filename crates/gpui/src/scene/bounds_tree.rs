@@ -737,6 +737,11 @@ impl BoundsTree {
         self.search_stack.clear();
     }
 
+    #[cfg(feature = "experimental-glass")]
+    pub(super) fn max_order(&self) -> u32 {
+        self.max_leaf.map_or(0, |(_, key)| key.ordering())
+    }
+
     /// Inserts bounds of the given kind into the tree and returns its assigned
     /// ordering.
     ///

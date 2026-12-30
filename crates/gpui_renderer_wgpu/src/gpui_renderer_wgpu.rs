@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 mod cosmic_text_system;
+#[cfg(feature = "experimental-glass")]
+mod experimental_glass;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

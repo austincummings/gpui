@@ -1219,6 +1219,15 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
             .simulate_resize(size);
     }
 
+    /// Changes the display scale without changing the logical viewport.
+    /// Call outside [`Self::update`], just like [`Self::simulate_resize`].
+    pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
+        self.cx
+            .platform
+            .expect_window(self.window)
+            .simulate_scale_factor_change(scale_factor);
+    }
+
     /// Measures unpaced window-level updates and rendering, for operations such as
     /// [`Self::simulate_resize`] that must run outside [`Self::update`].
     pub fn bench_window(&mut self, mut update: impl FnMut(&mut Self)) {

@@ -880,6 +880,18 @@ impl FrameRecords {
             .push(PaintOperation::AnimatedSprite(sprite, animation));
     }
 
+    #[cfg(feature = "experimental-glass")]
+    pub(super) fn insert_experimental_glass(&mut self, glass: crate::ExperimentalGlass) {
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == self.current
+        {
+            layer.invalidate();
+        }
+        self.records[self.current]
+            .paint_operations
+            .push(PaintOperation::ExperimentalGlass(glass));
+    }
+
     // --- Transaction checkpoint & rollback ---
 
     pub(crate) fn checkpoint(&mut self) -> FrameRecordsCheckpoint {

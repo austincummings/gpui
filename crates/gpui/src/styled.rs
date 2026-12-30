@@ -516,6 +516,13 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets a [`liquid_glass`](crate::liquid_glass) background. This replaces
+    /// any earlier [`Self::bg`] or material, and vice versa.
+    #[cfg(feature = "experimental-glass")]
+    fn material(self, material: crate::GlassMaterial) -> Self {
+        self.bg(material)
+    }
+
     /// Sets the border style of the element.
     fn border_dashed(mut self) -> Self {
         self.style().border_style = Some(BorderStyle::Dashed);

@@ -88,6 +88,14 @@ impl Element for Svg {
     type RequestLayoutState = ();
     type PrepaintState = Option<Hitbox>;
 
+    #[cfg(feature = "experimental-glass")]
+    fn glass_interactivity<'a>(
+        &'a mut self,
+        hitbox: &'a Self::PrepaintState,
+    ) -> Option<(&'a mut Interactivity, Option<&'a Hitbox>)> {
+        Some((&mut self.interactivity, hitbox.as_ref()))
+    }
+
     fn id(&self) -> Option<crate::ElementId> {
         self.interactivity.element_id.clone()
     }

@@ -276,6 +276,16 @@ impl TestWindow {
         );
     }
 
+    /// Simulates a display scale change through the resize callback, preserving logical bounds.
+    pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
+        let size = {
+            let mut state = self.state.borrow_mut();
+            state.scale_factor = scale_factor;
+            state.bounds.size
+        };
+        self.simulate_resize(size);
+    }
+
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
         self.state.borrow_mut().is_active = active;
         self.with_callback(

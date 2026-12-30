@@ -134,16 +134,6 @@ impl TestWindow {
         );
     }
 
-    /// Simulates a display scale change through the resize callback, preserving logical bounds.
-    pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
-        let size = {
-            let mut lock = self.state.borrow_mut();
-            lock.scale_factor = scale_factor;
-            lock.bounds.size
-        };
-        self.simulate_resize(size);
-    }
-
     /// Changes the window decorations and notifies the application.
     pub fn simulate_decorations_change(&self, decorations: Decorations) {
         self.state.borrow_mut().decorations = decorations;
